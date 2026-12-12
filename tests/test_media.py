@@ -44,12 +44,16 @@ class _FakeMsg:
         chat_id: int = 42,
         photo: list[dict] | None = None,
         document: dict | None = None,
+        voice: dict | None = None,
+        audio: dict | None = None,
     ) -> None:
         self.text = text
         self.chat_id = chat_id
         self.user_id = 99
         self.photo = photo
         self.document = document
+        self.voice = voice
+        self.audio = audio
 
 
 class _FakeState:
@@ -253,3 +257,32 @@ async def test_prompt_download_error_reported(tmp_path: Path) -> None:
     result = await build_media_prompt(msg, tg, _FakeState(str(tmp_path)), _fake_cfg())
     assert result is None
     assert any("Download failed" in s for _, s in tg.sent)
+
+
+async def test_prompt_voice_message(tmp_path: Path) -> None:
+    tg = _FakeTG(get_file_data=b"OggSfakeopus")
+    msg = _FakeMsg(
+        voice={
+            "file_id": "AwACAgIAAxkBA12345",
+            "mime_type": "audio/ogg",
+            "file_size": 2048,
+        }
+    )
+    result = await build_media_prompt(msg, tg, _FakeState(str(tmp_path)), _fake_cfg())
+    assert result is not None
+    assert "[Voice message:" in result
+    assert ".ogg" in result
+
+
+async def test_prompt_voice_too_large(tmp_path: Path) -> None:
+    tg = _FakeTG(get_file_data=b"x")
+    msg = _FakeMsg(
+        voice={
+            "file_id": "bigvoice123",
+            "mime_type": "audio/ogg",
+            "file_size": 50_000_000,
+        }
+    )
+    result = await build_media_prompt(msg, tg, _FakeState(str(tmp_path)), _fake_cfg())
+    assert result is None
+    assert any("Audio too large" in s for _, s in tg.sent)

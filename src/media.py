@@ -203,6 +203,25 @@ async def build_media_prompt(
                 path = save_to_inbox(wd, f"photo_{largest['file_id'][:12]}.jpg", data, inbox_cfg.max_total_bytes)
                 parts.append(f"[Photo: {path} — {len(data)//1024}KB]")
 
+    audio_media = msg.voice or msg.audio
+    if audio_media:
+        is_voice = msg.voice is not None
+        fsize = audio_media.get("file_size", 0)
+        if fsize > cfg.safety.media.max_photo_bytes:
+            await tg.send_message(msg.chat_id, "🎙️ Audio too large")
+        else:
+            ext = ".ogg" if is_voice else (Path(audio_media.get("file_name") or "").suffix or ".mp3")
+            prefix = "voice" if is_voice else "audio"
+            fname = f"{prefix}_{audio_media['file_id'][:12]}{ext}"
+            data = await _safe_download(tg, audio_media["file_id"], msg.chat_id, fname)
+            if data:
+                path = save_to_inbox(wd, fname, data, inbox_cfg.max_total_bytes)
+                label = "Voice message" if is_voice else "Audio"
+                parts.append(
+                    f"[{label}: {path} — {len(data)//1024}KB. "
+                    "Listen to this audio file and respond directly to the user's request.]"
+                )
+
     if msg.document:
         doc = msg.document
         fname = doc.get("file_name", "unknown")
