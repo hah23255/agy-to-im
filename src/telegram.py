@@ -15,6 +15,8 @@ class InboundMessage:
     text: str
     photo: list[dict[str, Any]] | None = None
     document: dict[str, Any] | None = None
+    voice: dict[str, Any] | None = None
+    audio: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -38,7 +40,9 @@ def parse_update(update: dict[str, Any]) -> InboundMessage | None:
     text = msg.get("text") or msg.get("caption") or ""
     photo = msg.get("photo")
     doc = msg.get("document")
-    if not text and photo is None and doc is None:
+    voice = msg.get("voice")
+    audio = msg.get("audio")
+    if not text and photo is None and doc is None and voice is None and audio is None:
         return None
     chat = msg.get("chat") or {}
     sender = msg.get("from") or {}
@@ -54,6 +58,8 @@ def parse_update(update: dict[str, Any]) -> InboundMessage | None:
         text=text,
         photo=list(photo) if isinstance(photo, list) else None,
         document=doc if isinstance(doc, dict) else None,
+        voice=voice if isinstance(voice, dict) else None,
+        audio=audio if isinstance(audio, dict) else None,
     )
 
 
