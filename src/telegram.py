@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import html
+import re
 from typing import Any
 
 from src.config import TelegramConfig
@@ -131,6 +133,92 @@ def chunk_message(text: str, max_len: int = 4096) -> list[str]:
     return chunks
 
 
+_FENCED_CODE_RE = re.compile(r"```(?:([a-zA-Z0-9_+-]+)\n|\n)?(.*?)```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.MULTILINE)
+_HR_RE = re.compile(r"^(?:[-*_]\s*){3,}$", re.MULTILINE)
+_BOLD_ITALIC_RE = re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*")
+_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_BOLD_UNDER_RE = re.compile(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)")
+_STRIKE_RE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
+_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
+_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_(?=\S)([^_\n]+?)(?<=\S)_(?!\w)")
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Convert common Markdown to Telegram-supported HTML."""
+    if not text:
+        return ""
+
+    placeholders: list[str] = []
+
+    def _stash(rendered: str) -> str:
+        idx = len(placeholders)
+        placeholders.append(rendered)
+        return f"\x00TGPH{idx}\x00"
+
+    def _sub_fenced(m: re.Match[str]) -> str:
+        lang = m.group(1) or ""
+        body = m.group(2)
+        if body.endswith("\n"):
+            body = body[:-1]
+        escaped = html.escape(body, quote=False)
+        if lang:
+            return _stash(f'<pre><code class="language-{lang}">{escaped}</code></pre>')
+        return _stash(f"<pre>{escaped}</pre>")
+
+    def _sub_inline_code(m: re.Match[str]) -> str:
+        return _stash(f"<code>{html.escape(m.group(1), quote=False)}</code>")
+
+    out = _FENCED_CODE_RE.sub(_sub_fenced, text)
+    out = _INLINE_CODE_RE.sub(_sub_inline_code, out)
+    out = html.escape(out, quote=False)
+
+    def _sub_link(m: re.Match[str]) -> str:
+        label, url = m.group(1), m.group(2)
+        if url.startswith(("http://", "https://", "tg://")):
+            safe_url = url.replace('"', "&quot;")
+            return f'<a href="{safe_url}">{label}</a>'
+        if url.startswith("file://"):
+            if label.startswith("\x00TGPH") and label.endswith("\x00"):
+                return label
+            return f"<code>{label}</code>"
+        return label
+
+    out = _LINK_RE.sub(_sub_link, out)
+    out = _HEADING_RE.sub(r"<b>\1</b>", out)
+    out = _HR_RE.sub("───", out)
+
+    lines = out.split("\n")
+    rendered_lines: list[str] = []
+    quote_buf: list[str] = []
+    for line in lines:
+        qm = re.match(r"^&gt;\s?(.*)$", line)
+        if qm:
+            quote_buf.append(qm.group(1))
+        else:
+            if quote_buf:
+                rendered_lines.append("<blockquote>" + "\n".join(quote_buf) + "</blockquote>")
+                quote_buf.clear()
+            rendered_lines.append(line)
+    if quote_buf:
+        rendered_lines.append("<blockquote>" + "\n".join(quote_buf) + "</blockquote>")
+    out = "\n".join(rendered_lines)
+
+    out = _BOLD_ITALIC_RE.sub(r"<b><i>\1</i></b>", out)
+    out = _BOLD_STAR_RE.sub(r"<b>\1</b>", out)
+    out = _BOLD_UNDER_RE.sub(r"<b>\1</b>", out)
+    out = _STRIKE_RE.sub(r"<s>\1</s>", out)
+    out = _ITALIC_STAR_RE.sub(r"<i>\1</i>", out)
+    out = _ITALIC_UNDER_RE.sub(r"<i>\1</i>", out)
+
+    for idx, rendered in enumerate(placeholders):
+        out = out.replace(f"\x00TGPH{idx}\x00", rendered)
+
+    return out
+
+
 import httpx
 
 
@@ -182,11 +270,20 @@ class TelegramClient:
         first_message_id: int | None = None
         chunks = chunk_message(text)
         for i, chunk in enumerate(chunks):
+            html_chunk = markdown_to_telegram_html(chunk)
             payload: dict[str, Any] = {"chat_id": chat_id, "text": chunk}
+            if len(html_chunk) <= 4096:
+                payload["text"] = html_chunk
+                payload["parse_mode"] = "HTML"
             if i == 0 and keyboard is not None:
                 payload["reply_markup"] = {"inline_keyboard": keyboard}
             r = await self._client.post(f"{self._base}/sendMessage", json=payload)
             data = r.json()
+            if not data.get("ok") and "parse_mode" in payload:
+                fallback = {k: v for k, v in payload.items() if k != "parse_mode"}
+                fallback["text"] = chunk
+                r = await self._client.post(f"{self._base}/sendMessage", json=fallback)
+                data = r.json()
             if not data.get("ok"):
                 raise RuntimeError(f"sendMessage failed: {data.get('description')}")
             if i == 0:
@@ -205,11 +302,15 @@ class TelegramClient:
         keyboard: InlineKeyboard | None = None,
     ) -> None:
         assert self._client is not None
+        html_text = markdown_to_telegram_html(text)
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
             "text": text,
         }
+        if len(html_text) <= 4096:
+            payload["text"] = html_text
+            payload["parse_mode"] = "HTML"
         if keyboard is not None:
             payload["reply_markup"] = {"inline_keyboard": keyboard}
         else:
@@ -220,6 +321,13 @@ class TelegramClient:
             desc = str(data.get("description", "")).lower()
             if "not modified" in desc:
                 return
+            if "parse_mode" in payload:
+                fallback = {k: v for k, v in payload.items() if k != "parse_mode"}
+                fallback["text"] = text
+                r = await self._client.post(f"{self._base}/editMessageText", json=fallback)
+                data = r.json()
+                if data.get("ok") or "not modified" in str(data.get("description", "")).lower():
+                    return
             raise RuntimeError(f"editMessageText failed: {data.get('description')}")
 
     async def answer_callback_query(

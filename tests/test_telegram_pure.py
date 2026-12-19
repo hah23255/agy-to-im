@@ -4,7 +4,13 @@ from __future__ import annotations
 import pytest
 
 from src.config import TelegramConfig
-from src.telegram import InboundMessage, chunk_message, is_authorized, parse_update
+from src.telegram import (
+    InboundMessage,
+    chunk_message,
+    is_authorized,
+    markdown_to_telegram_html,
+    parse_update,
+)
 
 
 # --- parse_update ----------------------------------------------------
@@ -106,3 +112,44 @@ def test_chunk_default_max_is_4096() -> None:
     body = "x" * 5000
     chunks = chunk_message(body)
     assert all(len(c) <= 4096 for c in chunks)
+
+
+# --- markdown_to_telegram_html ---------------------------------------
+
+def test_markdown_bold_italic_strike() -> None:
+    assert markdown_to_telegram_html("**bold** *italic* _em_ ~~old~~ ***both***") == (
+        "<b>bold</b> <i>italic</i> <i>em</i> <s>old</s> <b><i>both</i></b>"
+    )
+
+
+def test_markdown_preserves_snake_case_and_bullets() -> None:
+    src = "- foo_bar_baz\n* item_one\n2 * 3 * 4"
+    assert markdown_to_telegram_html(src) == "- foo_bar_baz\n* item_one\n2 * 3 * 4"
+
+
+def test_markdown_escapes_html_and_protects_code() -> None:
+    src = "Use `a < b && **x**` and <b>raw</b>"
+    assert markdown_to_telegram_html(src) == (
+        "Use <code>a &lt; b &amp;&amp; **x**</code> and &lt;b&gt;raw&lt;/b&gt;"
+    )
+
+
+def test_markdown_fenced_code_block() -> None:
+    src = "```python\nif x < 1:\n    print('**hi**')\n```"
+    assert markdown_to_telegram_html(src) == (
+        '<pre><code class="language-python">if x &lt; 1:\n    print(\'**hi**\')</code></pre>'
+    )
+
+
+def test_markdown_links_http_and_file() -> None:
+    src = "See [docs](https://example.com) and [.bashrc](file:///home/luis/.bashrc#L1)"
+    assert markdown_to_telegram_html(src) == (
+        'See <a href="https://example.com">docs</a> and <code>.bashrc</code>'
+    )
+
+
+def test_markdown_headings_and_blockquotes() -> None:
+    src = "## Title\n> line 1\n> line 2"
+    assert markdown_to_telegram_html(src) == (
+        "<b>Title</b>\n<blockquote>line 1\nline 2</blockquote>"
+    )
