@@ -71,3 +71,41 @@ async def test_send_chat_action_posts_typing(httpx_mock: HTTPXMock) -> None:
     body = req.read().decode()
     assert "typing" in body
     assert "10" in body
+
+
+async def test_send_message_formats_markdown_as_html(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        url="https://api.telegram.org/botTOKEN/sendMessage",
+        method="POST",
+        json={"ok": True, "result": {"message_id": 7}},
+    )
+    async with TelegramClient("TOKEN") as tg:
+        mid = await tg.send_message(chat_id=10, text="Hola **Luis** con `git`")
+    assert mid == 7
+    payload = httpx_mock.get_requests()[0].read().decode()
+    assert '"parse_mode":"HTML"' in payload or '"parse_mode": "HTML"' in payload
+    assert "<b>Luis</b>" in payload
+    assert "<code>git</code>" in payload
+
+
+async def test_send_message_falls_back_to_plain_text_on_html_error(
+    httpx_mock: HTTPXMock,
+) -> None:
+    httpx_mock.add_response(
+        url="https://api.telegram.org/botTOKEN/sendMessage",
+        method="POST",
+        json={"ok": False, "description": "Bad Request: can't parse entities"},
+        status_code=400,
+    )
+    httpx_mock.add_response(
+        url="https://api.telegram.org/botTOKEN/sendMessage",
+        method="POST",
+        json={"ok": True, "result": {"message_id": 8}},
+    )
+    async with TelegramClient("TOKEN") as tg:
+        mid = await tg.send_message(chat_id=10, text="Hello **world**")
+    assert mid == 8
+    reqs = httpx_mock.get_requests()
+    assert len(reqs) == 2
+    assert "parse_mode" not in reqs[1].read().decode()
+    assert "Hello **world**" in reqs[1].read().decode()
