@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,7 @@ class _FakeTelegram:
     updates_to_serve: list[list[dict[str, Any]]]
     sent_messages: list[tuple[int, str]]
     chat_actions: list[tuple[int, str]]
-    markdown_flags: list[bool] = field(default_factory=list)
+    last_markdown: bool | None = None
 
     async def __aenter__(self) -> "_FakeTelegram":
         return self
@@ -39,7 +39,7 @@ class _FakeTelegram:
     async def send_message(
         self, chat_id: int, text: str, *, keyboard: Any | None = None, markdown: bool = False
     ) -> int | None:
-        self.markdown_flags.append(markdown)
+        self.last_markdown = markdown
         self.sent_messages.append((chat_id, text))
         return None
 
@@ -111,7 +111,7 @@ async def test_run_replies_to_authorized_message(tmp_path: Path, monkeypatch: py
     chat_id, text = tg.sent_messages[0]
     assert chat_id == 10
     assert text == "echo:hello"
-    assert tg.markdown_flags == [True]  # only agy replies are Markdown
+    assert tg.last_markdown is True  # only agy replies are Markdown
 
     persisted = load_state(state_path, chats_root)
     assert persisted.last_update_id == 100
