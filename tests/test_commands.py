@@ -110,3 +110,32 @@ async def test_callback_mode_choice() -> None:
     reply = handle_callback(cq, cs, _cfg())
     assert cs.mode == "plan"
     assert "plan" in reply.toast.lower()
+
+
+def test_read_context_usage_from_db_and_transcript(tmp_path) -> None:
+    import json
+    import sqlite3
+    from src.commands import _read_context_usage
+
+    db = tmp_path / "conversation_summaries.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE conversation_summaries "
+        "(conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT)"
+    )
+    con.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+        ("conv-1", '["file:///tmp/chat-42"]', "2026-12-19 08:00:00"),
+    )
+    con.commit()
+    con.close()
+
+    logs = tmp_path / "brain" / "conv-1" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript.jsonl").write_text(
+        json.dumps({"model": "gemini-4-neon-medium", "input_tokens": 2000, "cache_read_tokens": 75000, "output_tokens": 500})
+        + "\n"
+    )
+
+    assert _read_context_usage("/tmp/chat-42", agy_data_dir=tmp_path) == (77500, 1_000_000)
+    assert _read_context_usage("/tmp/other", agy_data_dir=tmp_path) is None
