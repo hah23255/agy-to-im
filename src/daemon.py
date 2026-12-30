@@ -40,7 +40,7 @@ class _TelegramLike(Protocol):
     async def get_me(self) -> dict[str, Any]: ...
     async def get_updates(self, offset: int, timeout: int = 30) -> list[dict[str, Any]]: ...
     async def send_message(
-        self, chat_id: int, text: str, *, keyboard: Any | None = None
+        self, chat_id: int, text: str, *, keyboard: Any | None = None, markdown: bool = False
     ) -> int | None: ...
     async def edit_message_text(
         self, chat_id: int, message_id: int, text: str, *, keyboard: Any | None = None
@@ -135,7 +135,7 @@ async def _do_turn(
     except Exception:
         pass
     try:
-        await tg.send_message(msg.chat_id, reply)
+        await tg.send_message(msg.chat_id, reply, markdown=True)
     except Exception as err:
         LOG.error("sendMessage failed chat=%s: %s", msg.chat_id, err)
 

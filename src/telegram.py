@@ -136,6 +136,7 @@ def chunk_message(text: str, max_len: int = 4096) -> list[str]:
 _FENCED_CODE_RE = re.compile(r"```(?:([a-zA-Z0-9_+-]+)\n|\n)?(.*?)```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+_BARE_URL_RE = re.compile(r"https?://[^\s\x00<*]*[^\s\x00<*_~]")
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.MULTILINE)
 _HR_RE = re.compile(r"^(?:[-*_]\s*){3,}$", re.MULTILINE)
 _BOLD_ITALIC_RE = re.compile(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*")
@@ -179,14 +180,16 @@ def markdown_to_telegram_html(text: str) -> str:
         label, url = m.group(1), m.group(2)
         if url.startswith(("http://", "https://", "tg://")):
             safe_url = url.replace('"', "&quot;")
-            return f'<a href="{safe_url}">{label}</a>'
+            # Stash the tag so the emphasis rules below cannot edit the URL.
+            return _stash(f'<a href="{safe_url}">') + label + "</a>"
         if url.startswith("file://"):
-            if label.startswith("\x00TGPH") and label.endswith("\x00"):
+            if "\x00" in label:  # already rendered as code
                 return label
-            return f"<code>{label}</code>"
-        return label
+            return _stash(f"<code>{label}</code>")
+        return f"[{label}]" + _stash(f"({url})")
 
     out = _LINK_RE.sub(_sub_link, out)
+    out = _BARE_URL_RE.sub(lambda m: _stash(m.group(0)), out)
     out = _HEADING_RE.sub(r"<b>\1</b>", out)
     out = _HR_RE.sub("───", out)
 
@@ -213,10 +216,31 @@ def markdown_to_telegram_html(text: str) -> str:
     out = _ITALIC_STAR_RE.sub(r"<i>\1</i>", out)
     out = _ITALIC_UNDER_RE.sub(r"<i>\1</i>", out)
 
-    for idx, rendered in enumerate(placeholders):
-        out = out.replace(f"\x00TGPH{idx}\x00", rendered)
+    # Newest first: a stashed item can contain an older placeholder.
+    for idx in range(len(placeholders) - 1, -1, -1):
+        out = out.replace(f"\x00TGPH{idx}\x00", placeholders[idx])
 
     return out
+
+
+# Room for the fence lines that chunk_markdown adds around a split code block.
+_FENCE_MARGIN = 96
+
+
+def chunk_markdown(text: str, max_len: int = 4096) -> list[str]:
+    """Like chunk_message, but a code block split across chunks stays fenced in each."""
+    if len(text) <= max_len:
+        return chunk_message(text, max_len)
+    chunks: list[str] = []
+    fence = ""  # opening line of the block still open, "" outside a block
+    for chunk in chunk_message(text, max_len - _FENCE_MARGIN):
+        prefix = f"{fence}\n" if fence else ""
+        for line in chunk.split("\n"):
+            if line.startswith("```") and line.count("```") % 2:
+                lang = re.match(r"```([a-zA-Z0-9_+-]{0,40})", line)
+                fence = "" if fence else f"```{lang.group(1) if lang else ''}"
+        chunks.append(prefix + chunk + ("\n```" if fence else ""))
+    return chunks
 
 
 import httpx
@@ -265,21 +289,25 @@ class TelegramClient:
         text: str,
         *,
         keyboard: InlineKeyboard | None = None,
+        markdown: bool = False,
     ) -> int | None:
+        """Send text, split to Telegram's limit. markdown=True renders it as HTML."""
         assert self._client is not None
         first_message_id: int | None = None
-        chunks = chunk_message(text)
+        chunks = chunk_markdown(text) if markdown else chunk_message(text)
         for i, chunk in enumerate(chunks):
-            html_chunk = markdown_to_telegram_html(chunk)
             payload: dict[str, Any] = {"chat_id": chat_id, "text": chunk}
-            if len(html_chunk) <= 4096:
-                payload["text"] = html_chunk
+            if markdown:
+                # Telegram applies its length limit after parsing, so tags are free.
+                payload["text"] = markdown_to_telegram_html(chunk)
                 payload["parse_mode"] = "HTML"
             if i == 0 and keyboard is not None:
                 payload["reply_markup"] = {"inline_keyboard": keyboard}
             r = await self._client.post(f"{self._base}/sendMessage", json=payload)
             data = r.json()
-            if not data.get("ok") and "parse_mode" in payload:
+            # 400 covers every way Telegram can reject the formatting. Rate limits
+            # (429) and blocked bots (403) would fail again, so they are not retried.
+            if not data.get("ok") and markdown and r.status_code == 400:
                 fallback = {k: v for k, v in payload.items() if k != "parse_mode"}
                 fallback["text"] = chunk
                 r = await self._client.post(f"{self._base}/sendMessage", json=fallback)
@@ -302,15 +330,11 @@ class TelegramClient:
         keyboard: InlineKeyboard | None = None,
     ) -> None:
         assert self._client is not None
-        html_text = markdown_to_telegram_html(text)
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
             "text": text,
         }
-        if len(html_text) <= 4096:
-            payload["text"] = html_text
-            payload["parse_mode"] = "HTML"
         if keyboard is not None:
             payload["reply_markup"] = {"inline_keyboard": keyboard}
         else:
@@ -321,13 +345,6 @@ class TelegramClient:
             desc = str(data.get("description", "")).lower()
             if "not modified" in desc:
                 return
-            if "parse_mode" in payload:
-                fallback = {k: v for k, v in payload.items() if k != "parse_mode"}
-                fallback["text"] = text
-                r = await self._client.post(f"{self._base}/editMessageText", json=fallback)
-                data = r.json()
-                if data.get("ok") or "not modified" in str(data.get("description", "")).lower():
-                    return
             raise RuntimeError(f"editMessageText failed: {data.get('description')}")
 
     async def answer_callback_query(
