@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,7 +13,8 @@ import pytest
 from src.agy_runner import AgyResult
 from src.config import AgyConfig, Config, TelegramConfig
 from src.daemon import DaemonInfo, run
-from src.state import load_state
+from src.queue import TurnQueue
+from src.state import ChatState, State, load_state, save_state
 
 
 pytestmark = pytest.mark.asyncio
@@ -254,3 +257,65 @@ async def test_run_logs_one_line_per_turn(
     assert "exit=0" in msg
     assert "ms=" in msg
     assert "reply_len=" in msg
+
+
+@pytest.mark.parametrize("trigger", ["command", "button"])
+async def test_daemon_survives_unreadable_usage_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    """Bad agy token data must not stop the daemon or leave the update unhandled."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("src.daemon._QUEUE", TurnQueue())  # rate limits are shared between tests
+    chats_root = tmp_path / "chats"
+    chat_dir = chats_root / "10"
+    chat_dir.mkdir(parents=True)
+    state_path = tmp_path / "state.json"
+    save_state(
+        state_path,
+        State(last_update_id=6, chats={10: ChatState(chat_dir=str(chat_dir), has_session=True)}),
+    )
+    base = tmp_path / ".gemini" / "antigravity-cli"
+    logs = base / "brain" / "conv-1" / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript.jsonl").write_text('{"input_tokens": "n/a"}\n')
+    con = sqlite3.connect(base / "conversation_summaries.db")
+    con.execute(
+        "CREATE TABLE conversation_summaries "
+        "(conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT)"
+    )
+    con.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+        ("conv-1", json.dumps([f"file://{chat_dir}"]), "2026-12-19 08:00:00"),
+    )
+    con.commit()
+    con.close()
+
+    if trigger == "command":
+        update = _msg("/status", update_id=7)
+    else:
+        update = {
+            "update_id": 7,
+            "callback_query": {
+                "id": "q",
+                "from": {"id": 42},
+                "message": {"message_id": 1, "chat": {"id": 10}},
+                "data": "nav:settings",
+            },
+        }
+    tg = _FakeTelegram(updates_to_serve=[[update]], sent_messages=[], chat_actions=[])
+    stop = asyncio.Event()
+
+    async def _stopper() -> None:
+        await asyncio.sleep(0.1)
+        stop.set()
+
+    await asyncio.gather(
+        run(
+            cfg=_cfg(), state_path=state_path, chats_root=chats_root, tg=tg, agy_path="agy",
+            info=DaemonInfo(bot_username="", started_at=0.0, agy_version=""), stop_event=stop,
+        ),
+        _stopper(),
+    )
+    assert len(tg.sent_messages) == 1
+    assert "Context:  n/a" in tg.sent_messages[0][1]
+    assert load_state(state_path, chats_root).last_update_id == 7

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     from src.state import ChatState
     from src.telegram import CallbackQuery, InboundMessage
 
+LOG = logging.getLogger("antigravity_telegram_bridge")
 DEFAULT_MODEL = "gemini-3.7-flash-high"
 
 MODEL_CHOICES: tuple[str, ...] = (
@@ -139,6 +141,8 @@ def _read_context_usage(
                     d = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(d, dict):
+                    continue
                 if "input_tokens" in d or "cache_read_tokens" in d:
                     last_entry = d
     except OSError:
@@ -162,7 +166,13 @@ def render_status(cs: "ChatState", cfg: "Config") -> str:
     home = os.path.expanduser("~")
     workdir = cs.chat_dir.replace(home, "~", 1)
     if cs.has_session:
-        usage = _read_context_usage(cs.chat_dir)
+        try:
+            usage = _read_context_usage(cs.chat_dir)
+        except Exception as exc:
+            # agy owns these files and their format is undocumented. A bad value
+            # must not reach the daemon loop, which would exit.
+            LOG.warning("context usage unreadable: %s", type(exc).__name__)
+            usage = None
         if usage is not None:
             used, limit = usage
             if limit:

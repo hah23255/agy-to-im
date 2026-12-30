@@ -1,7 +1,12 @@
 """Unit tests for src.commands — bridge command handlers."""
 from __future__ import annotations
 
-from src.commands import handle_callback, handle_text_command
+import json
+import sqlite3
+
+import pytest
+
+from src.commands import handle_callback, handle_text_command, render_status
 from src.config import AgyConfig, Config, TelegramConfig
 from src.state import ChatState
 from src.telegram import CallbackQuery
@@ -113,8 +118,6 @@ async def test_callback_mode_choice() -> None:
 
 
 def test_read_context_usage_from_db_and_transcript(tmp_path) -> None:
-    import json
-    import sqlite3
     from src.commands import _read_context_usage
 
     db = tmp_path / "conversation_summaries.db"
@@ -139,3 +142,63 @@ def test_read_context_usage_from_db_and_transcript(tmp_path) -> None:
 
     assert _read_context_usage("/tmp/chat-42", agy_data_dir=tmp_path) == (77500, 1_000_000)
     assert _read_context_usage("/tmp/other", agy_data_dir=tmp_path) is None
+
+
+# --- /status with unreadable agy usage data ----------------------------
+
+def _write_transcript(home, chat_dir: str, lines: list[str], conv_id: object = "conv-1") -> None:
+    """Create the agy database and transcript that /status reads under home."""
+    base = home / ".gemini" / "antigravity-cli"
+    logs = base / "brain" / str(conv_id) / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "transcript.jsonl").write_text("\n".join(lines) + "\n")
+    con = sqlite3.connect(base / "conversation_summaries.db")
+    con.execute(
+        "CREATE TABLE conversation_summaries "
+        "(conversation_id, workspace_uris TEXT, last_modified_time TEXT)"
+    )
+    con.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+        (conv_id, json.dumps([f"file://{chat_dir}"]), "2026-12-19 08:00:00"),
+    )
+    con.commit()
+    con.close()
+
+
+_GOOD_LINE = json.dumps({"model": "gemini-x", "input_tokens": 2000, "cache_read_tokens": 75000, "output_tokens": 500})
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"input_tokens": "n/a"}',
+        '{"input_tokens": {"n": 1}}',
+        '{"input_tokens": Infinity}',
+        '{"input_tokens": ' + "9" * 5000 + "}",
+        '{"input_tokens": ' + "[" * 200_000 + "}",
+    ],
+    ids=["text", "object", "infinity", "huge-number", "deep-nesting"],
+)
+def test_status_shows_na_for_unreadable_usage(tmp_path, monkeypatch, line) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _write_transcript(tmp_path, "/tmp/chat", [line])
+    cs = _state()
+    cs.has_session = True
+    assert "Context:  n/a" in render_status(cs, _cfg())
+
+
+def test_status_shows_na_for_null_conversation_id(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _write_transcript(tmp_path, "/tmp/chat", [_GOOD_LINE], conv_id=None)
+    cs = _state()
+    cs.has_session = True
+    assert "Context:  n/a" in render_status(cs, _cfg())
+
+
+@pytest.mark.parametrize("line", ['["input_tokens"]', '"input_tokens"'], ids=["list", "string"])
+def test_status_skips_lines_that_are_not_objects(tmp_path, monkeypatch, line) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _write_transcript(tmp_path, "/tmp/chat", [_GOOD_LINE, line])
+    cs = _state()
+    cs.has_session = True
+    assert "Context:  77.5k / 1M (7.8%)" in render_status(cs, _cfg())
