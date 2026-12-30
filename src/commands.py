@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+from pathlib import Path
+import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -78,12 +81,98 @@ def _effective_mode(cs: "ChatState", cfg: "Config") -> tuple[str, str]:
     return cfg.agy.mode, "config"
 
 
+def _format_tokens(n: int) -> str:
+    if n >= 1_000_000:
+        val = n / 1_000_000
+        return f"{int(val)}M" if n % 1_000_000 == 0 else f"{val:.1f}M"
+    if n >= 1_000:
+        val = n / 1_000
+        return f"{int(val)}k" if n % 1_000 == 0 else f"{val:.1f}k"
+    return str(n)
+
+
+def _model_context_limit(model: str) -> int | None:
+    m = model.lower()
+    if "gemini" in m:
+        return 1_000_000
+    if "claude" in m:
+        return 200_000
+    return None
+
+
+def _read_context_usage(
+    chat_dir: str,
+    agy_data_dir: Path | None = None,
+) -> tuple[int, int | None] | None:
+    """Read latest context token usage for chat_dir from agy's local transcript."""
+    base = agy_data_dir or (Path.home() / ".gemini" / "antigravity-cli")
+    db_path = base / "conversation_summaries.db"
+    if not db_path.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                "SELECT conversation_id FROM conversation_summaries "
+                "WHERE workspace_uris LIKE ? "
+                "ORDER BY last_modified_time DESC LIMIT 1",
+                (f'%"file://{chat_dir}"%',),
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if not row:
+        return None
+
+    transcript = base / "brain" / row[0] / ".system_generated" / "logs" / "transcript.jsonl"
+    if not transcript.is_file():
+        return None
+
+    last_entry: dict | None = None
+    try:
+        with transcript.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "input_tokens" not in line and "cache_read_tokens" not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "input_tokens" in d or "cache_read_tokens" in d:
+                    last_entry = d
+    except OSError:
+        return None
+
+    if not last_entry:
+        return None
+
+    used = (
+        int(last_entry.get("input_tokens") or 0)
+        + int(last_entry.get("cache_read_tokens") or 0)
+        + int(last_entry.get("output_tokens") or 0)
+    )
+    return used, _model_context_limit(str(last_entry.get("model") or ""))
+
+
 def render_status(cs: "ChatState", cfg: "Config") -> str:
     model, model_src = _effective_model(cs, cfg)
     mode, mode_src = _effective_mode(cs, cfg)
     session = "active (resumes next turn)" if cs.has_session else "fresh (next turn starts new)"
     home = os.path.expanduser("~")
     workdir = cs.chat_dir.replace(home, "~", 1)
+    if cs.has_session:
+        usage = _read_context_usage(cs.chat_dir)
+        if usage is not None:
+            used, limit = usage
+            if limit:
+                context_str = f"{_format_tokens(used)} / {_format_tokens(limit)} ({used * 100 / limit:.1f}%)"
+            else:
+                context_str = f"{_format_tokens(used)} tokens"
+        else:
+            context_str = "n/a"
+    else:
+        context_str = "0 (fresh)"
     return (
         "🟢 Antigravity Bridge — Status\n"
         f"Model:      {model}  [{model_src}]\n"
@@ -92,6 +181,7 @@ def render_status(cs: "ChatState", cfg: "Config") -> str:
         "This chat:\n"
         f"  Session:  {session}\n"
         f"  Turns:    {cs.turn_count}\n"
+        f"  Context:  {context_str}\n"
         f"  Workdir:  {workdir}"
     )
 
